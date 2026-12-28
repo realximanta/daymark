@@ -26,10 +26,13 @@ echo "[*] aapt2 compile"
 aapt2 compile --dir "$PROJECT/res" -o "$WORK/res.zip"
 
 echo "[*] aapt2 link"
+# aapt2 needs the package in the manifest; Gradle takes it from `namespace` instead.
+sed 's/<manifest /<manifest package="com.ximanta.opendiary" /' "$PROJECT/AndroidManifest.xml" > "$WORK/AndroidManifest.xml"
 aapt2 link -o "$WORK/apk/base.apk" \
     -I "$ANDROID_JAR" \
     --java "$WORK/r" \
-    --manifest "$PROJECT/AndroidManifest.xml" \
+    --manifest "$WORK/AndroidManifest.xml" \
+    --min-sdk-version 26 --target-sdk-version 34 --version-code 14 --version-name 4.3.0 \
     "$WORK/res.zip"
 
 STDLIB="${KOTLIN_STDLIB:-}"
