@@ -29,8 +29,6 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class SyncService : Service() {
 
-    private val running = AtomicBoolean(false)
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -74,7 +72,7 @@ class SyncService : Service() {
                         edit.putBoolean(Config.KEY_LAST_SYNC_OK, false)
                             .putString(
                                 Config.KEY_LAST_SYNC_ERROR,
-                                "Passcode rejected — check Settings → Security"
+                                "Passcode rejected — check Settings → Sync passcode"
                             )
                         postPasscodeWarning()
                     }
@@ -125,18 +123,33 @@ class SyncService : Service() {
 
         val db = EntryDbHelper(applicationContext)
         try {
-            val queue = db.getUnsynced()
-            if (queue.isEmpty()) return SyncResult.EMPTY
+            var didWork = false
+            // A few passes pick up entries saved while the previous pass was uploading.
+            for (pass in 1..3) {
+                val deletes = db.getPendingDeletes()
+                val queue = db.getUnsynced()
+                if (deletes.isEmpty() && queue.isEmpty()) break
+                didWork = true
 
-            for (entry in queue) {
-                when (postEntryWithRetry(entry, passcode)) {
-                    PostResult.OK -> db.markSynced(entry.id)
-                    PostResult.AUTH_FAILED -> return SyncResult.AUTH_FAILED
-                    PostResult.BAD_REQUEST -> return SyncResult.BAD_REQUEST
-                    PostResult.FAILED -> return SyncResult.FAILED
+                // Removals go first so an edited entry is replaced, not duplicated.
+                for (item in deletes) {
+                    when (deleteRemote(item, passcode)) {
+                        PostResult.OK -> db.clearPendingDelete(item.id)
+                        PostResult.AUTH_FAILED -> return SyncResult.AUTH_FAILED
+                        PostResult.BAD_REQUEST -> return SyncResult.BAD_REQUEST
+                        PostResult.FAILED -> return SyncResult.FAILED
+                    }
+                }
+                for (entry in queue) {
+                    when (postEntryWithRetry(entry, passcode)) {
+                        PostResult.OK -> db.markSynced(entry)
+                        PostResult.AUTH_FAILED -> return SyncResult.AUTH_FAILED
+                        PostResult.BAD_REQUEST -> return SyncResult.BAD_REQUEST
+                        PostResult.FAILED -> return SyncResult.FAILED
+                    }
                 }
             }
-            return SyncResult.OK
+            return if (didWork) SyncResult.OK else SyncResult.EMPTY
         } finally {
             db.close()
         }
@@ -214,6 +227,40 @@ class SyncService : Service() {
         }
     }
 
+    private fun deleteRemote(item: PendingDelete, passcode: String): PostResult {
+        var conn: HttpURLConnection? = null
+        try {
+            val bytes = JSONObject()
+                .put("category", item.category)
+                .put("timestamp", item.timestamp)
+                .toString()
+                .toByteArray(StandardCharsets.UTF_8)
+            conn = (URL(Config.BACKEND_URL + "/entry").openConnection() as HttpURLConnection).apply {
+                requestMethod = "DELETE"
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "Daymark-Android")
+                setRequestProperty("Authorization", "Bearer $passcode")
+                setFixedLengthStreamingMode(bytes.size)
+                doOutput = true
+                connectTimeout = 25_000
+                readTimeout = 30_000
+            }
+            conn.outputStream.use { it.write(bytes) }
+            return when (conn.responseCode) {
+                in 200..299, 404 -> PostResult.OK // 404: already gone
+                401, 403 -> PostResult.AUTH_FAILED
+                400, 413 -> PostResult.BAD_REQUEST
+                else -> PostResult.FAILED
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "delete failed: ${t.message}", t)
+            return PostResult.FAILED
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     private fun readBody(conn: HttpURLConnection): String {
         val stream = try { conn.inputStream } catch (_: Throwable) { conn.errorStream }
         if (stream == null) return ""
@@ -239,6 +286,7 @@ class SyncService : Service() {
         append("\"category\":").append(quote(entry.category)).append(',')
         append("\"rawText\":").append(quote(entry.text)).append(',')
         append("\"timestamp\":").append(entry.timestamp)
+        append(",\"mood\":").append(quote(entry.mood))
         if (entry.completed) append(",\"completed\":true")
         append('}')
     }
@@ -291,8 +339,8 @@ class SyncService : Service() {
             )
         }
         val intent = android.app.PendingIntent.getActivity(
-            this, 0,
-            Intent(this, SettingsActivity::class.java),
+            this, 1, // distinct from the reminder, so its tab extra is kept
+            Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_TAB, MainActivity.TAB_SETTINGS),
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
         )
         val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -333,6 +381,9 @@ class SyncService : Service() {
     }
 
     companion object {
+        private val running = AtomicBoolean(false)
+        val isRunning: Boolean get() = running.get()
+
         const val TAG = "DaymarkSync"
         const val CHANNEL_ID = "daymark_sync"
         const val WARN_CHANNEL_ID = "daymark_sync_warn"

@@ -29,14 +29,15 @@ Perfect for:
 
 | Feature | Details |
 |---------|---------|
-| **🔐 Secure Sync** | App opens freely, but syncing requires a secret passcode set in Preferences |
-| **🌙 Dynamic Theming** | Beautiful Light & Dark modes (System, Light, or Dark) with smooth transitions |
-| **📱 Modern UI** | Custom drawer navigation, hero panels, and rounded category cards |
-| **🔒 Private & Secure** | Entries stored locally first, synced via GitHub App |
-| **🤖 AI Formatting** | Groq-powered markdown structuring (never alters facts) |
-| **⏰ Smart Reminders** | Configurable daily reminder notifications |
-| **🔄 Background Sync** | Foreground service ensures reliable syncing |
-| **📦 Offline-First** | Works without internet; queues entries for sync |
+| **🏠 Four tabs** | Today, Timeline, Insights and Settings |
+| **✍️ Composer** | Chapter and mood chips, word count, on-device format preview |
+| **🔎 Search & edit** | Search from Today; edit or delete any entry |
+| **🔥 Insights** | Forgiving streak, week chart, 5-week heatmap, chapter breakdown |
+| **🔒 App lock** | Optional 4-digit code |
+| **🔐 Secure sync** | Requires the sync passcode set in Settings |
+| **🌙 Theming** | System, Light or Dark |
+| **⏰ Reminders** | Daily nudge, only if nothing was written that day |
+| **📦 Offline-first** | Entries, edits and GitHub removals queue until you are online |
 
 ---
 
@@ -61,15 +62,16 @@ The app provides 9 pre-configured journaling categories:
 ### Android App (`daymark`)
 ```text
 app/src/main/kotlin/com/ximanta/opendiary/
-├── MainActivity.kt           # Dashboard UI + drawer + category grid
-├── PasscodeActivity.kt       # Secure passcode entry & storage
-├── SettingsActivity.kt       # Theme, reminders, passcode setup
-├── TasksActivity.kt          # Multi-task editor for tasks/plans
-├── SyncService.kt            # Foreground sync to backend
-├── EntryDbHelper.kt          # SQLite local storage
-├── Config.kt                 # Configuration constants
-├── AlarmScheduler.kt         # Reminder scheduling
-└── DaymarkPolish.kt          # UI animations & dynamic styling
+├── MainActivity.kt      # App shell, navigation, lock and sync state
+├── Screens.kt           # Today, Timeline, Insights, Settings
+├── Composer.kt          # Writing and editing sheet
+├── LockScreen.kt        # 4-digit app lock
+├── Ui.kt                # Theme colours and custom views
+├── Journal.kt           # Chapters, moods, prompts, streak
+├── Stores.kt            # Sync passcode and PIN storage
+├── EntryDbHelper.kt     # SQLite storage and removal queue
+├── SyncService.kt       # Foreground sync to backend
+└── Config.kt            # Configuration constants
 ```
 
 ### Backend Service (`daymark-app`)
@@ -161,9 +163,8 @@ The app uses a two-tier access model:
 2. **Secured Sync:** To push entries to GitHub, the passcode must be set.
 
 To set the passcode:
-1. Open the app → Tap the hamburger menu (☰) → **Preferences**.
-2. Scroll to the **Security** section → Tap **Set / Change passcode**.
-3. Enter the exact string you configured in the `DAYMARK_PASSCODE` environment variable on Render.
+1. Open the app → **Settings** → **Sync passcode**.
+2. Enter the exact string you configured in the `DAYMARK_PASSCODE` environment variable on Render.
 
 Entries will now sync silently in the background using the `Authorization: Bearer <passcode>` header.
 
@@ -173,8 +174,8 @@ Entries will now sync silently in the background using the `Authorization: Beare
 
 ### First Launch
 1. Grant **POST_NOTIFICATIONS** permission.
-2. Set your passcode in Preferences (required for sync).
-3. Select a category from the grid.
+2. Set your sync passcode in Settings (required for sync).
+3. Tap a chapter on Today.
 4. Type your entry and tap **Save**.
 
 ### Viewing Entries
@@ -190,7 +191,7 @@ Entries will now sync silently in the background using the `Authorization: Beare
 | Issue | Solution |
 |-------|----------|
 | **"App not installed as package conflicts"** | You are trying to install an APK signed with a different key. Uninstall the old app first. |
-| **Sync fails with 401 Unauthorized** | The passcode in Preferences does not match `DAYMARK_PASSCODE` on Render. |
+| **Sync fails with 401 Unauthorized** | The sync passcode in Settings does not match `DAYMARK_PASSCODE` on Render. |
 | **Theme doesn't change** | Restart the app. The theme is applied in `onCreate()`. |
 | **Entries not syncing** | Check your internet connection and verify the backend URL in `Config.kt`. |
 

@@ -3,339 +3,420 @@ package com.ximanta.opendiary
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
-import android.content.DialogInterface
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.view.LayoutInflater
-import android.view.MotionEvent
+import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
-import android.view.animation.OvershootInterpolator
-import android.widget.BaseAdapter
-import android.widget.Button
-import android.widget.EditText
-import android.widget.GridView
-import android.widget.ImageButton
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 
+/** Shell of the app: theme, bottom navigation, overlays, sync and lock state. */
 class MainActivity : Activity() {
 
-    private lateinit var db: EntryDbHelper
-    private var updateInProgress = false
+    lateinit var db: EntryDbHelper
+    lateinit var ui: Ui
+    lateinit var prefs: SharedPreferences
+    var entries: List<Entry> = emptyList()
+
+    var tab = TAB_TODAY
+    var query = ""
+    var filter: String? = null
+    var promptIndex = 0
+    var updateTag: String? = null
+    var updateStatus: String? = null
+
+    private lateinit var root: FrameLayout
+    private lateinit var page: FrameLayout
+    private lateinit var nav: LinearLayout
+    private lateinit var toastView: TextView
+    private var composer: Composer? = null
+    private var lock: View? = null
+    private var needsLock = false
     private var appliedTheme = ""
+    private val dialogs = ArrayList<Dialog>()
+    private val hideToast = Runnable { toastView.visibility = View.GONE }
+    private val refreshLater = Runnable { refresh(animate = false) }
 
-    private lateinit var drawer: LinearLayout
-    private lateinit var scrim: View
-    private lateinit var menuBtn: ImageButton
-    private var drawerOpen = false
-    private val drawerWidthPx by lazy { (290 * resources.displayMetrics.density).toInt() }
-
-    private var pendingUpdateTag: String? = null
-    private var downX = 0f
-
-    private val categories = arrayOf(
-        "Currently Doing", "What I Ate", "New Idea", "Schedule/Tasks", "Regret",
-        "Success of the Day", "Travelled To", "Plan for Tomorrow", "Watched"
-    )
-    private val icons = arrayOf("🏃", "🍽️", "💡", "✅", "😞", "🏆", "🚗", "📅", "🎬")
-
-    private fun rid(name: String, type: String): Int = resources.getIdentifier(name, type, packageName)
+    // Kept in a field: SharedPreferences only holds listeners weakly.
+    private val syncListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == Config.KEY_LAST_SYNC_AT) {
+            root.removeCallbacks(refreshLater)
+            root.postDelayed(refreshLater, 250)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // 🔥 FIX: Apply theme before super.onCreate
-        applyThemeIfNeeded()
-
+        prefs = getSharedPreferences(Config.PREFS, Context.MODE_PRIVATE)
+        appliedTheme = themeMode()
+        val dark = isDark()
+        setTheme(if (dark) R.style.AppTheme_Dark else R.style.AppTheme)
         super.onCreate(savedInstanceState)
-        setContentView(rid("activity_main", "layout"))
-        appliedTheme = currentThemeKey()
+
         db = EntryDbHelper(this)
+        ui = Ui(this, Palette(dark))
+        savedInstanceState?.let {
+            tab = it.getInt("tab")
+            query = it.getString("query", "")
+            filter = it.getString("filter")
+            promptIndex = it.getInt("prompt")
+        }
+        if (intent.hasExtra(EXTRA_TAB)) tab = intent.getIntExtra(EXTRA_TAB, TAB_TODAY)
+        buildShell()
+        refresh(animate = true)
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        savedInstanceState?.getString("draftChapter")?.let {
+            val id = savedInstanceState.getLong("draftId", -1L)
+            openComposer(Journal.of(it), if (id < 0) null else db.getEntry(id),
+                savedInstanceState.getString("draft"), savedInstanceState.getString("draftMood"))
+        }
 
-        setupDrawer()
-        setupGrid()
-        setupVersionFooter()
+        needsLock = PinStore.isEnabled(this) && !unlocked
+        applySecureFlag()
+
+        if (savedInstanceState == null) {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            if (PasscodeStore.hasPasscode(this)) startSyncService(this)
+        }
         scheduleAlarms()
-        maybeStartSync()
         checkForUpdates()
     }
 
-    /**
-     * Swipe Right from left edge to open, Swipe Left on drawer to close.
-     */
-    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-        if (ev != null) {
-            when (ev.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = ev.x
-                }
-                MotionEvent.ACTION_UP -> {
-                    val deltaX = ev.x - downX
-                    
-                    // Open: Swipe right starting from the left 15% of the screen
-                    if (!drawerOpen && downX < resources.displayMetrics.widthPixels * 0.15f && deltaX > 150) {
-                        openDrawer()
-                    } 
-                    // Close: Swipe left anywhere on the screen if drawer is open
-                    else if (drawerOpen && deltaX < -150) {
-                        closeDrawer()
-                    }
-                }
-            }
+    private fun buildShell() {
+        val p = ui.p
+        window.statusBarColor = p.bg
+        window.navigationBarColor = p.bg
+        if (!p.dark) {
+            var flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            if (Build.VERSION.SDK_INT >= 27) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            window.decorView.systemUiVisibility = flags
         }
-        return super.dispatchTouchEvent(ev)
+        page = FrameLayout(this)
+        nav = ui.row().apply {
+            background = ui.box(if (p.dark) 0xF0101022.toInt() else 0xF0FFFFFF.toInt(), 26)
+            setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6))
+        }
+        val shell = ui.column()
+        shell.addView(page, ui.lp(h = 0, weight = 1f))
+        shell.addView(nav, ui.lp(l = 16, r = 16, b = 12, t = 4))
+
+        toastView = ui.text("", 12f, ON_GOLD, 700).apply {
+            background = ui.gold(50)
+            gravity = Gravity.CENTER
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(10))
+            visibility = View.GONE
+            elevation = ui.dp(20).toFloat()
+        }
+        root = FrameLayout(this)
+        root.addView(AuroraView(this, p), MATCH, MATCH)
+        root.addView(shell, MATCH, MATCH)
+        root.addView(toastView, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            setMargins(ui.dp(24), ui.dp(16), ui.dp(24), 0)
+        })
+        setContentView(root)
     }
 
-    private fun maybeStartSync() {
-        if (PasscodeStore.hasPasscode(this)) {
-            startSyncService(this)
+    /** Reloads entries and redraws the current tab, keeping scroll position. */
+    fun refresh(animate: Boolean = false) {
+        entries = db.getAllEntries()
+        renderNav()
+        Screens(this).render(page, animate)
+    }
+
+    private fun renderNav() {
+        nav.removeAllViews()
+        val items = listOf(
+            "Today" to R.drawable.ic_home, "Timeline" to R.drawable.ic_book_open,
+            "Insights" to R.drawable.ic_bar_chart_3, "Settings" to R.drawable.ic_settings
+        )
+        items.forEachIndexed { index, (label, icon) ->
+            val active = tab == index
+            val color = if (active) ON_GOLD else ui.p.faint
+            val item = ui.column(
+                ui.icon(icon, color, 19),
+                ui.text(label, 10f, color, 700)
+            ).apply {
+                gravity = Gravity.CENTER
+                if (active) background = ui.gold(20)
+                setPadding(0, ui.dp(8), 0, ui.dp(8))
+                isSelected = active
+            }
+            ui.press(item) { go(index) }
+            nav.addView(item, ui.lp(0, weight = 1f))
+        }
+    }
+
+    fun go(target: Int) {
+        if (tab == target) return
+        hideKeyboard()
+        tab = target
+        refresh(animate = true)
+    }
+
+    fun openComposer(chapter: Chapter, edit: Entry? = null, draft: String? = null, mood: String? = null) {
+        if (composer != null) return
+        hideKeyboard()
+        composer = Composer(this, chapter, edit, draft, mood).also {
+            root.addView(it.view, root.indexOfChild(toastView), FrameLayout.LayoutParams(MATCH, MATCH))
+            it.view.translationY = ui.dp(42).toFloat()
+            it.view.alpha = 0f
+            it.view.animate().translationY(0f).alpha(1f).setDuration(280).start()
+        }
+    }
+
+    fun closeComposer() {
+        val current = composer ?: return
+        hideKeyboard()
+        root.removeView(current.view)
+        composer = null
+    }
+
+    fun toast(message: String) {
+        toastView.removeCallbacks(hideToast)
+        toastView.text = message
+        toastView.visibility = View.VISIBLE
+        toastView.postDelayed(hideToast, 2800)
+    }
+
+    /** Dialogs are tracked so none stays on top of the lock screen. */
+    fun show(dialog: Dialog) {
+        dialogs.add(dialog)
+        dialog.setOnDismissListener { dialogs.remove(dialog) }
+        dialog.show()
+    }
+
+    fun dialog() = AlertDialog.Builder(this)
+
+    fun hideKeyboard() {
+        val focused = currentFocus ?: return
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(focused.windowToken, 0)
+        focused.clearFocus()
+    }
+
+    // ─── Sync ────────────────────────────────────────────────────────
+
+    fun syncNow() {
+        if (!PasscodeStore.hasPasscode(this)) {
+            askSyncPasscode()
+            return
+        }
+        if (entries.none { !it.synced } && db.getPendingDeletes().isEmpty()) toast("Everything is synced")
+        else toast("Sync started")
+        startSyncService(this)
+        root.postDelayed(refreshLater, 120)
+    }
+
+    /** Pushes changes quietly after a save or delete. */
+    fun autoSync() {
+        if (PasscodeStore.hasPasscode(this)) startSyncService(this)
+    }
+
+    fun askSyncPasscode() {
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "Matches DAYMARK_PASSCODE"
+            setText(PasscodeStore.get(this@MainActivity).orEmpty())
+        }
+        val wrap = FrameLayout(this).apply { setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0); addView(input) }
+        val d = dialog().setTitle("Sync passcode").setView(wrap)
+            .setPositiveButton("Save", null).setNegativeButton("Cancel", null).create()
+        d.setOnShowListener {
+            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val code = input.text.toString().trim()
+                if (code.length < 4) {
+                    input.error = "At least 4 characters"
+                    return@setOnClickListener
+                }
+                PasscodeStore.save(this, code)
+                d.dismiss()
+                toast("Passcode saved. Sync is enabled.")
+                startSyncService(this)
+                refresh()
+            }
+        }
+        show(d)
+    }
+
+    fun delete(entry: Entry) {
+        val current = db.getEntry(entry.id) ?: return
+        val d = dialog().setTitle("Delete this entry?").setNegativeButton("Cancel", null)
+        if (current.synced) {
+            d.setMessage("This device only keeps the copy in your GitHub journal. Both removes it from GitHub too.")
+                .setNeutralButton("This device") { _, _ -> remove(current, alsoRemote = false) }
+                .setPositiveButton("Both") { _, _ -> remove(current, alsoRemote = true) }
         } else {
-            Toast.makeText(this, "Tip: set your passcode in Preferences to enable syncing.", Toast.LENGTH_LONG).show()
+            d.setMessage("This cannot be undone.")
+                .setPositiveButton("Delete") { _, _ -> remove(current, alsoRemote = false) }
         }
+        show(d.create())
     }
 
-    private fun setupDrawer() {
-        drawer = findViewById(rid("navDrawer", "id"))
-        scrim = findViewById(rid("scrim", "id"))
-        menuBtn = findViewById(rid("menuBtn", "id"))
+    private fun remove(entry: Entry, alsoRemote: Boolean) {
+        if (alsoRemote) db.queueRemoteDelete(entry.category, entry.timestamp)
+        db.deleteEntry(entry.id)
+        toast(if (alsoRemote) "Deleted · GitHub removal queued" else "Entry deleted")
+        refresh()
+        autoSync()
+    }
 
-        menuBtn.setOnClickListener { if (drawerOpen) closeDrawer() else openDrawer() }
-        scrim.setOnClickListener { closeDrawer() }
+    // ─── Theme, reminders, updates ───────────────────────────────────
 
-        findViewById<View>(rid("navHistory", "id")).setOnClickListener {
-            closeDrawer()
-            startActivity(Intent(this, HistoryActivity::class.java))
-            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-        }
-        findViewById<View>(rid("navSettings", "id")).setOnClickListener {
-            closeDrawer()
-            startActivity(Intent(this, SettingsActivity::class.java))
-            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-        }
-        findViewById<View>(rid("navSync", "id")).setOnClickListener {
-            closeDrawer()
-            if (PasscodeStore.hasPasscode(this)) {
-                startSyncService(this)
-                Toast.makeText(this, "Sync started", Toast.LENGTH_SHORT).show()
-                refreshStats()
-            } else {
-                Toast.makeText(this, "No passcode set. Open Preferences → Security to set one.", Toast.LENGTH_LONG).show()
+    fun themeMode(): String = prefs.getString(Config.KEY_THEME, Config.THEME_SYSTEM) ?: Config.THEME_SYSTEM
+
+    private fun isDark(): Boolean {
+        val mode = themeMode()
+        return mode == Config.THEME_DARK ||
+            (mode == Config.THEME_SYSTEM && (resources.configuration.uiMode and 0x30) == 0x20)
+    }
+
+    fun setThemeMode(mode: String) {
+        if (mode == themeMode()) return
+        prefs.edit().putString(Config.KEY_THEME, mode).apply()
+        recreate()
+    }
+
+    fun scheduleAlarms() {
+        AlarmScheduler.scheduleSync(this)
+        if (prefs.getBoolean(Config.KEY_REMINDER_ENABLED, Config.DEFAULT_REMINDER_ENABLED)) {
+            AlarmScheduler.scheduleReminder(
+                this,
+                prefs.getInt(Config.KEY_REMINDER_HOUR, Config.DEFAULT_REMINDER_HOUR),
+                prefs.getInt(Config.KEY_REMINDER_MIN, Config.DEFAULT_REMINDER_MIN)
+            )
+        } else AlarmScheduler.cancelReminder(this)
+    }
+
+    fun versionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0"
+    } catch (_: Exception) {
+        "0.0"
+    }
+
+    private fun checkForUpdates() {
+        UpdateChecker.check(versionName()) { info ->
+            if (info != null && !isDestroyed) {
+                updateTag = info.tag
+                refresh()
             }
         }
+    }
 
-        findViewById<Button>(rid("updateBtn", "id")).setOnClickListener {
-            triggerUpdateInstall()
-        }
-
-        findViewById<ImageButton>(rid("syncIconBtn", "id")).setOnClickListener {
-            if (PasscodeStore.hasPasscode(this)) {
-                startSyncService(this)
-                Toast.makeText(this, "Sync started", Toast.LENGTH_SHORT).show()
-                refreshStats()
-            } else {
-                Toast.makeText(this, "No passcode set. Open Preferences → Security to set one.", Toast.LENGTH_LONG).show()
+    fun installUpdate() {
+        if (updateStatus != null) return
+        updateStatus = "Preparing…"
+        refresh()
+        UpdateChecker.check(versionName()) { info ->
+            if (info == null) {
+                updateStatus = null
+                toast("Could not fetch the update")
+                refresh()
+            } else UpdateDownloader.downloadAndInstall(this, info.apkUrl) { message, finished ->
+                updateStatus = if (finished) null else message
+                if (finished) toast(message)
+                if (!isDestroyed) refresh()
             }
         }
     }
 
-    private fun openDrawer() {
-        if (drawerOpen) return
-        drawerOpen = true
-        scrim.visibility = View.VISIBLE
-        scrim.alpha = 0f
-        scrim.animate().alpha(1f).setDuration(220).start()
-        drawer.animate().translationX(0f).setDuration(300).setInterpolator(OvershootInterpolator(0.85f)).start()
-        menuBtn.animate().rotation(90f).setDuration(260).start()
-        menuBtn.postDelayed({ menuBtn.setImageResource(rid("ic_close", "drawable")) }, 90)
+    // ─── App lock ────────────────────────────────────────────────────
+
+    fun applySecureFlag() {
+        if (PinStore.isEnabled(this)) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
-    private fun closeDrawer() {
-        if (!drawerOpen) return
-        drawerOpen = false
-        scrim.animate().alpha(0f).setDuration(200).withEndAction { scrim.visibility = View.GONE }.start()
-        drawer.animate().translationX(-drawerWidthPx.toFloat() - 30f).setDuration(240).start()
-        menuBtn.animate().rotation(0f).setDuration(240).start()
-        menuBtn.postDelayed({ menuBtn.setImageResource(rid("ic_menu", "drawable")) }, 90)
+    /** Shows the PIN pad over everything; [onDone] runs only after success. */
+    fun showPinPad(mode: LockScreen.Mode, onDone: () -> Unit = {}) {
+        if (lock != null) return
+        hideKeyboard()
+        val screen = LockScreen(this, mode) { success ->
+            lock?.let { root.removeView(it) }
+            lock = null
+            if (success) {
+                unlocked = true
+                onDone()
+            }
+        }
+        lock = screen.view
+        root.addView(screen.view, FrameLayout.LayoutParams(MATCH, MATCH))
     }
 
-    override fun onBackPressed() {
-        if (drawerOpen) closeDrawer() else super.onBackPressed()
-    }
+    // ─── Lifecycle ───────────────────────────────────────────────────
 
-    private fun setupGrid() {
-        val grid = findViewById<GridView>(rid("gridButtons", "id"))
-        grid.adapter = CategoryAdapter()
-        grid.setOnItemClickListener { _, view, position, _ ->
-            view?.animate()?.scaleX(0.93f)?.scaleY(0.93f)?.setDuration(80)?.withEndAction {
-                view.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
-            }?.start()
-
-            val category = categories[position]
-            if (category == "Schedule/Tasks" || category == "Plan for Tomorrow") {
-                startActivity(Intent(this, TasksActivity::class.java).putExtra("category", category))
-                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-            } else showEntryDialog(category, icons[position])
+    override fun onStart() {
+        super.onStart()
+        if (needsLock && PinStore.isEnabled(this)) {
+            // A half-finished "set PIN" pad must not stand in for the lock.
+            lock?.let { root.removeView(it) }
+            lock = null
+            showPinPad(LockScreen.Mode.UNLOCK) {
+                needsLock = false
+                unlocked = true
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        if (::db.isInitialized && appliedTheme != currentThemeKey()) {
+        if (appliedTheme != themeMode()) {
             recreate()
             return
         }
-        if (!::db.isInitialized) return
-        refreshStats()
-
-        val header = findViewById<LinearLayout>(rid("header", "id"))
-        header.alpha = 0f
-        header.translationY = -30f
-        header.animate().alpha(1f).translationY(0f).setDuration(480).setStartDelay(40).start()
-
-        val grid = findViewById<GridView>(rid("gridButtons", "id"))
-        grid.postDelayed({
-            for (i in 0 until grid.childCount) {
-                val child = grid.getChildAt(i)
-                child.alpha = 0f
-                child.translationY = 70f
-                child.animate().alpha(1f).translationY(0f).setDuration(360).setStartDelay((i * 55).toLong()).start()
-            }
-        }, 120)
+        prefs.registerOnSharedPreferenceChangeListener(syncListener)
+        refresh()
     }
 
-    private fun refreshStats() {
-        if (!::db.isInitialized) return
-        val total = db.getEntryCount()
-        val pending = db.getUnsyncedCount()
-        val prefs = getSharedPreferences(Config.PREFS, Context.MODE_PRIVATE)
-        val last = prefs.getLong(Config.KEY_LAST_SYNC_AT, 0L)
-        val status = when {
-            !PasscodeStore.hasPasscode(this) -> "Set passcode to sync"
-            pending > 0 -> "$pending waiting to sync"
-            last > 0L && !prefs.getBoolean(Config.KEY_LAST_SYNC_OK, true) -> "Sync needs attention"
-            last > 0L -> "All synced"
-            else -> "Sync not run yet"
+    override fun onPause() {
+        prefs.unregisterOnSharedPreferenceChangeListener(syncListener)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations && PinStore.isEnabled(this)) {
+            needsLock = true
+            unlocked = false
+            dialogs.toList().forEach { it.dismiss() }
         }
-        findViewById<TextView>(rid("statsView", "id")).text = "$total entries • $status"
+        super.onStop()
     }
 
-    private fun setupVersionFooter() {
-        try {
-            val vn = packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
-            findViewById<TextView>(rid("versionFooter", "id")).text = "Daymark v$vn"
-        } catch (_: Throwable) { }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.hasExtra(EXTRA_TAB)) go(intent.getIntExtra(EXTRA_TAB, TAB_TODAY))
     }
 
-    private fun scheduleAlarms() {
-        AlarmScheduler.scheduleSync(this)
-        val prefs = getSharedPreferences(Config.PREFS, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(Config.KEY_REMINDER_ENABLED, Config.DEFAULT_REMINDER_ENABLED)) {
-            AlarmScheduler.scheduleReminder(this, prefs.getInt(Config.KEY_REMINDER_HOUR, Config.DEFAULT_REMINDER_HOUR), prefs.getInt(Config.KEY_REMINDER_MIN, Config.DEFAULT_REMINDER_MIN))
-        } else AlarmScheduler.cancelReminder(this)
-    }
-
-    private fun applyThemeIfNeeded() {
-        val mode = getSharedPreferences(Config.PREFS, Context.MODE_PRIVATE).getString(Config.KEY_THEME, Config.THEME_SYSTEM) ?: Config.THEME_SYSTEM
-        val dark = mode == Config.THEME_DARK || (mode == Config.THEME_SYSTEM && (resources.configuration.uiMode and 0x30) == 0x20)
-        val styleId = resources.getIdentifier(if (dark) "AppTheme_Dark" else "AppTheme", "style", packageName)
-        if (styleId != 0) setTheme(styleId)
-    }
-
-    private fun currentThemeKey(): String = getSharedPreferences(Config.PREFS, Context.MODE_PRIVATE).getString(Config.KEY_THEME, Config.THEME_SYSTEM) ?: Config.THEME_SYSTEM
-
-    private fun checkForUpdates() {
-        val versionName = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0" } catch (_: Exception) { "0.0" }
-        UpdateChecker.check(versionName) { info ->
-            if (info != null && !updateInProgress) {
-                pendingUpdateTag = info.tag
-                val btn = findViewById<Button>(rid("updateBtn", "id"))
-                btn.visibility = View.VISIBLE
-                btn.text = "⬆ Update to ${info.tag}"
-            }
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putInt("tab", tab)
+        out.putString("query", query)
+        out.putString("filter", filter)
+        out.putInt("prompt", promptIndex)
+        composer?.let {
+            out.putString("draftChapter", it.chapter.name)
+            out.putLong("draftId", it.edit?.id ?: -1L)
+            out.putString("draft", it.draft)
+            out.putString("draftMood", it.mood)
         }
     }
 
-    private fun triggerUpdateInstall() {
-        if (updateInProgress) return
-        val tag = pendingUpdateTag ?: return
-        val btn = findViewById<Button>(rid("updateBtn", "id"))
-        updateInProgress = true
-        btn.isEnabled = false
-        closeDrawer()
-        btn.postDelayed({
-            btn.text = "Preparing…"
-            val versionName = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0" } catch (_: Exception) { "0.0" }
-            UpdateChecker.check(versionName) { info2 ->
-                if (info2 == null) {
-                    updateInProgress = false; btn.isEnabled = true; btn.text = "⬆ Update to $tag"; return@check
-                }
-                UpdateDownloader.downloadAndInstall(this, info2.apkUrl) { msg, finished ->
-                    btn.text = msg
-                    if (finished) { updateInProgress = false; btn.isEnabled = true }
-                }
-            }
-        }, 250)
-    }
-
-    private inner class CategoryAdapter : BaseAdapter() {
-        private val inflater = LayoutInflater.from(this@MainActivity)
-        override fun getCount(): Int = categories.size
-        override fun getItem(position: Int): Any = categories[position]
-        override fun getItemId(position: Int): Long = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val view = convertView ?: inflater.inflate(rid("item_category", "layout"), parent, false)
-            view.findViewById<TextView>(rid("itemIcon", "id")).text = icons[position]
-            view.findViewById<TextView>(rid("itemLabel", "id")).text = categories[position]
-            return view
+    override fun onBackPressed() {
+        when {
+            lock != null -> if (needsLock) moveTaskToBack(true) else { root.removeView(lock); lock = null }
+            composer != null -> closeComposer()
+            tab != TAB_TODAY -> go(TAB_TODAY)
+            else -> super.onBackPressed()
         }
-    }
-
-    private fun showEntryDialog(category: String, emoji: String) {
-        val view = LayoutInflater.from(this).inflate(rid("dialog_entry", "layout"), null)
-        val emojiView = view.findViewById<TextView>(rid("dialogEmoji", "id"))
-        val titleView = view.findViewById<TextView>(rid("dialogTitle", "id"))
-        val input = view.findViewById<EditText>(rid("dialogInput", "id"))
-        val counter = view.findViewById<TextView>(rid("dialogCounter", "id"))
-
-        emojiView.text = emoji
-        titleView.text = category
-
-        input.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { counter.text = "${s?.length ?: 0} / 2000" }
-            override fun afterTextChanged(s: android.text.Editable?) = Unit
-        })
-
-        val dlg = AlertDialog.Builder(this).setView(view).setPositiveButton("Save", null).setNegativeButton("Cancel", null).create()
-
-        dlg.setOnShowListener(object : DialogInterface.OnShowListener {
-            override fun onShow(di: DialogInterface?) {
-                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                    val text = input.text.toString().trim()
-                    if (text.isEmpty()) {
-                        Toast.makeText(this@MainActivity, "Type something first", Toast.LENGTH_SHORT).show()
-                        return@setOnClickListener
-                    }
-                    if (db.insertEntry(category, text, System.currentTimeMillis()) < 0) {
-                        Toast.makeText(this@MainActivity, "Could not save entry", Toast.LENGTH_LONG).show()
-                        return@setOnClickListener
-                    }
-                    Toast.makeText(this@MainActivity, "Saved offline; syncing when possible", Toast.LENGTH_SHORT).show()
-                    dlg.dismiss()
-                    refreshStats()
-                    if (PasscodeStore.hasPasscode(this@MainActivity)) startSyncService(this@MainActivity)
-                }
-            }
-        })
-        dlg.show()
-        input.requestFocus()
     }
 
     override fun onDestroy() {
@@ -344,12 +425,21 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val REQUEST_NOTIFICATIONS = 1001
+        const val TAB_TODAY = 0
+        const val TAB_TIMELINE = 1
+        const val TAB_INSIGHTS = 2
+        const val TAB_SETTINGS = 3
+        const val EXTRA_TAB = "tab"
+
+        /** Survives a theme-change recreate, but not leaving the app or process death. */
+        private var unlocked = false
+
         fun startSyncService(ctx: Context) {
             try {
-                val intent = Intent(ctx, SyncService::class.java)
-                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent) else ctx.startService(intent)
-            } catch (_: Throwable) { Toast.makeText(ctx, "Sync could not start", Toast.LENGTH_SHORT).show() }
+                ctx.startForegroundService(Intent(ctx, SyncService::class.java))
+            } catch (_: Throwable) {
+                Toast.makeText(ctx, "Sync could not start", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }
